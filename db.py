@@ -22,6 +22,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from models import Job
 from dedup import find_cross_source_match, source_trust
+from delivery_policy import delivery_transition, retry_timestamp
 
 DB_FILE = os.getenv("JOBS_DB_PATH", "jobs.db")
 SCHEMA_VERSION = 11
@@ -1299,14 +1300,6 @@ def recover_stale_sending_deliveries(
     return int(cur.rowcount)
 
 
-def retry_timestamp(received_at: datetime, delay_seconds: int) -> str:
-    """Round up to stored second precision so cooldowns never end early."""
-    deadline = received_at + timedelta(seconds=delay_seconds)
-    if deadline.microsecond:
-        deadline += timedelta(seconds=1)
-    return _utc_iso(deadline)
-
-
 def record_delivery_result(
     conn: sqlite3.Connection,
     job_id: int,
@@ -1335,36 +1328,7 @@ def record_delivery_result(
     ).fetchone()
     attempt_no = int(current["attempt_count"] if current else 0) + 1
 
-    normalized = (outcome or "RETRYABLE").upper()
-    if normalized == "SENT":
-        status = "sent"
-        sent_at = attempted_at
-        next_attempt_at = None
-    elif normalized == "RATE_LIMITED":
-        status = "retry_wait"
-        sent_at = None
-        wait_seconds = max(1, int(retry_after_s or 60))
-        next_attempt_at = retry_timestamp(now, wait_seconds)
-    elif normalized == "RETRYABLE":
-        status = "retry_wait"
-        sent_at = None
-        next_attempt_at = retry_timestamp(now, 60)
-    elif normalized == "UNKNOWN":
-        status = "unknown"
-        sent_at = None
-        next_attempt_at = None
-    elif normalized == "CONFIG_ERROR":
-        status = "config_error"
-        sent_at = None
-        next_attempt_at = None
-    elif normalized == "EXPIRED":
-        status = "expired"
-        sent_at = None
-        next_attempt_at = None
-    else:
-        status = "failed_permanent"
-        sent_at = None
-        next_attempt_at = None
+    transition = delivery_transition(outcome, now, retry_after_s=retry_after_s)
 
     ts = now_utc()
     conn.execute(
@@ -1391,12 +1355,12 @@ def record_delivery_result(
         (
             job_id,
             topic_key,
-            status,
-            sent_at,
+            transition.status,
+            transition.sent_at,
             error or "",
             attempt_no,
-            next_attempt_at,
-            normalized,
+            transition.next_attempt_at,
+            transition.outcome,
             http_status,
             tg_error_code,
             retry_after_s,
@@ -1417,7 +1381,7 @@ def record_delivery_result(
             topic_key,
             attempt_no,
             attempted_at,
-            normalized,
+            transition.outcome,
             http_status,
             tg_error_code,
             error or "",
