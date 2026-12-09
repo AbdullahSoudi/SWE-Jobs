@@ -212,6 +212,9 @@ def init_db(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_jobs_source
             ON jobs(source, last_seen_at);
 
+        CREATE INDEX IF NOT EXISTS idx_jobs_first_seen_at
+            ON jobs(first_seen_at DESC);
+
         CREATE TABLE IF NOT EXISTS job_postings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             job_id INTEGER NOT NULL,
