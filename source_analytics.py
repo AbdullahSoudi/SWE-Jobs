@@ -82,6 +82,29 @@ def _job_is_in_scope(location: str, *, saudi_only: bool) -> bool:
     return normalize_saudi_location(location).is_saudi
 
 
+def _observations_with_peers(conn, observations: list, now_iso: str):
+    """Read peer observations in bounded batches, including unrequested sources."""
+    # Keep the IDs plus cutoff below SQLite's legacy 999-parameter limit.
+    batch_size = 500
+    for start in range(0, len(observations), batch_size):
+        batch = observations[start:start + batch_size]
+        job_ids = [int(observation["job_id"]) for observation in batch]
+        placeholders = ",".join("?" for _ in job_ids)
+        peers: dict[int, list] = {}
+        for row in conn.execute(
+            f"""
+            SELECT job_id, source, first_seen_at
+            FROM source_observations
+            WHERE job_id IN ({placeholders}) AND first_seen_at <= ?
+            ORDER BY job_id, first_seen_at, source
+            """,
+            (*job_ids, now_iso),
+        ):
+            peers.setdefault(int(row["job_id"]), []).append(row)
+        for observation in batch:
+            yield observation, peers.get(int(observation["job_id"]), [])
+
+
 def build_source_analytics(
     conn,
     *,
@@ -158,22 +181,15 @@ def build_source_analytics(
         exclusive = 0
         lead_minutes: list[float] = []
 
-        for obs in observation_rows:
-            if not _job_is_in_scope(str(obs["location"] or ""), saudi_only=saudi_only):
-                continue
+        scoped_observations = [
+            obs for obs in observation_rows
+            if _job_is_in_scope(str(obs["location"] or ""), saudi_only=saudi_only)
+        ]
+        for obs, all_obs in _observations_with_peers(conn, scoped_observations, now_iso):
             source_seen = _parse_iso(str(obs["first_seen_at"]))
             in_activity_window = source_seen >= discovery_start
             if in_activity_window:
                 discoveries += 1
-            all_obs = conn.execute(
-                """
-                SELECT source, first_seen_at
-                FROM source_observations
-                WHERE job_id = ? AND first_seen_at <= ?
-                ORDER BY first_seen_at, source
-                """,
-                (int(obs["job_id"]), now_iso),
-            ).fetchall()
             if not all_obs:
                 continue
             earliest = min(_parse_iso(str(row["first_seen_at"])) for row in all_obs)
