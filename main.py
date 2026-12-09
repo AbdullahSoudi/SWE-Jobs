@@ -51,6 +51,12 @@ from telegram_sender import (
     route_job,
 )
 from cleanup import cleanup_join_messages
+from delivery_policy import (
+    aggregate_delivery_status as _aggregate_delivery_status,
+    parse_delivery_time as _parse_iso,
+    retry_timestamp,
+    topic_ready as _topic_ready,
+)
 from freshness import (
     BASELINE,
     UNCERTAIN,
@@ -101,7 +107,6 @@ from db import (
     mark_source_baselined,
     mark_topic_sending,
     record_delivery_result,
-    retry_timestamp,
     record_source_observation,
     record_source_run_history,
     recover_stale_sending_deliveries,
@@ -499,13 +504,6 @@ def persist_filtered_jobs(
     )
 
 
-def _parse_iso(value: str) -> datetime:
-    text = (value or "").strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    return ensure_utc(datetime.fromisoformat(text))
-
-
 def _delivery_deadline(first_seen_at: str) -> str:
     deadline = _parse_iso(first_seen_at) + timedelta(minutes=PENDING_SEND_MAX_AGE_MINUTES)
     return iso_utc(deadline)
@@ -518,41 +516,6 @@ def _coerce_send_result(value: object) -> TelegramSendResult:
     if bool(value):
         return TelegramSendResult(True, SENT)
     return TelegramSendResult(False, RETRYABLE, "sender returned false")
-
-
-def _topic_ready(state: dict | None, reference_time: datetime) -> bool:
-    if not state:
-        return True
-    status = str(state.get("status") or "queued")
-    if status == "queued":
-        return True
-    if status != "retry_wait":
-        return False
-    next_attempt = state.get("next_attempt_at")
-    if not next_attempt:
-        return True
-    return _parse_iso(str(next_attempt)) <= reference_time
-
-
-def _aggregate_delivery_status(target_topics: list[str], states: dict[str, dict]) -> str:
-    """Derive the job-level status from durable per-topic delivery rows."""
-    if not target_topics:
-        return "skipped"
-    statuses = [str((states.get(topic) or {}).get("status") or "queued") for topic in target_topics]
-    if all(status == "sent" for status in statuses):
-        return "sent"
-    if all(status == "expired" for status in statuses):
-        return "expired"
-
-    has_sent = any(status == "sent" for status in statuses)
-    has_retryable = any(status in {"queued", "retry_wait", "sending"} for status in statuses)
-    if has_retryable:
-        return "partial" if has_sent else "retry"
-
-    if any(status == "unknown" for status in statuses):
-        return "partial_failed" if has_sent else "unknown"
-
-    return "partial_failed" if has_sent else "failed"
 
 
 def send_pending_jobs(
