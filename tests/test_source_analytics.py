@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -184,6 +185,86 @@ class SourceAnalyticsTests(unittest.TestCase):
                     reference_time=self.now,
                 )[0]
                 self.assertEqual(row.discoveries, 0)
+
+
+    def test_peer_queries_are_batched_across_many_discoveries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with connect(os.path.join(tmp, "jobs.db")) as conn:
+                set_metadata(conn, "source_analytics_started_at", iso_utc(self.now - timedelta(days=3)))
+                for number in range(100):
+                    job_id, _ = upsert_job(conn, self._job(str(1000 + number)))
+                    for source, minutes, is_new in (("first", 60, True), ("second", 30, False)):
+                        record_source_observation(
+                            conn, job_id, source,
+                            observed_at=iso_utc(self.now - timedelta(minutes=minutes)),
+                            was_new_job=is_new,
+                        )
+                queries = []
+                conn.set_trace_callback(queries.append)
+                rows = build_source_analytics(conn, sources=("first", "second"), reference_time=self.now)
+                conn.set_trace_callback(None)
+
+                self.assertEqual([row.discoveries for row in rows], [100, 100])
+                self.assertEqual([row.first_discoveries for row in rows], [100, 0])
+                self.assertEqual(rows[0].median_lead_minutes, 30.0)
+                selects = [query for query in queries if query.lstrip().upper().startswith("SELECT")]
+                self.assertLessEqual(len(selects), 7)
+
+    def test_large_batches_include_unrequested_peers_and_preserve_ties(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with connect(os.path.join(tmp, "jobs.db")) as conn:
+                set_metadata(conn, "source_analytics_started_at", iso_utc(self.now - timedelta(days=3)))
+                seen = iso_utc(self.now - timedelta(hours=25))
+                for number in range(501):
+                    job_id, _ = upsert_job(conn, self._job(str(2000 + number)))
+                    for source in ("requested", "unrequested"):
+                        record_source_observation(
+                            conn, job_id, source, observed_at=seen,
+                            was_new_job=source == "requested",
+                        )
+                conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+                queries = []
+                conn.set_trace_callback(queries.append)
+                row = build_source_analytics(
+                    conn, sources=("requested",), hours=72, reference_time=self.now,
+                )[0]
+                conn.set_trace_callback(None)
+
+                self.assertEqual(row.discoveries, 501)
+                self.assertEqual(row.first_discoveries, 501)
+                self.assertEqual(row.mature_first_discoveries, 501)
+                self.assertEqual(row.exclusive_24h, 0)
+                self.assertEqual(row.median_lead_minutes, 0.0)
+                selects = [query for query in queries if query.lstrip().upper().startswith("SELECT")]
+                self.assertLessEqual(len(selects), 5)
+
+    def test_peers_outside_report_window_are_read_but_future_peers_are_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with connect(os.path.join(tmp, "jobs.db")) as conn:
+                set_metadata(conn, "source_analytics_started_at", iso_utc(self.now - timedelta(days=7)))
+                older_id, _ = upsert_job(conn, self._job("3000"))
+                future_id, _ = upsert_job(conn, self._job("3001"))
+                for job_id in (older_id, future_id):
+                    record_source_observation(
+                        conn, job_id, "requested",
+                        observed_at=iso_utc(self.now - timedelta(hours=25)), was_new_job=True,
+                    )
+                record_source_observation(
+                    conn, older_id, "earlier",
+                    observed_at=iso_utc(self.now - timedelta(days=5)),
+                )
+                record_source_observation(
+                    conn, future_id, "future",
+                    observed_at=iso_utc(self.now + timedelta(hours=1)),
+                )
+                row = build_source_analytics(
+                    conn, sources=("requested",), hours=72, reference_time=self.now,
+                )[0]
+                self.assertEqual(row.discoveries, 2)
+                self.assertEqual(row.first_discoveries, 1)
+                self.assertEqual(row.mature_first_discoveries, 1)
+                self.assertEqual(row.exclusive_24h, 1)
+                self.assertIsNone(row.median_lead_minutes)
 
 
 if __name__ == "__main__":
