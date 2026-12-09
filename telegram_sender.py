@@ -116,6 +116,27 @@ def route_job(job: Job) -> list[str]:
 
 # ─── Message Formatting ──────────────────────────────────────
 
+def _utf16_units(text: str) -> int:
+    return sum(2 if ord(character) > 0xFFFF else 1 for character in text)
+
+
+def _truncate_utf16(text: str, limit: int) -> str:
+    """Clip display text at a code-point boundary, leaving room for an ellipsis."""
+    if _utf16_units(text) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+    remaining = limit - 1
+    prefix = []
+    for character in text:
+        width = 2 if ord(character) > 0xFFFF else 1
+        if width > remaining:
+            break
+        prefix.append(character)
+        remaining -= width
+    return "".join(prefix).rstrip() + "…"
+
+
 def _market_hashtags(job: Job) -> list[str]:
     tags: list[str] = saudi_location_hashtags(job.location)
     if not tags and _is_egypt_job(job):
@@ -135,11 +156,13 @@ def _market_hashtags(job: Job) -> list[str]:
 
 def format_job_message(job: Job) -> str:
     emoji = job.emoji
-    title = _escape_html(job.title)
-    company = _escape_html(job.company) if job.company else "Unknown"
-    location = _escape_html(job.location) if job.location else "Not specified"
-    discovery_source = _escape_html(job.discovery_source_display)
-    apply_source = _escape_html(job.apply_source_display)
+    # Bound source-controlled display fields before escaping. The link target
+    # stays complete, and ordinary short messages retain their existing text.
+    title = _escape_html(job.title, max_units=300)
+    company = _escape_html(job.company, max_units=200) if job.company else "Unknown"
+    location = _escape_html(job.location, max_units=200) if job.location else "Not specified"
+    discovery_source = _escape_html(job.discovery_source_display, max_units=120)
+    apply_source = _escape_html(job.apply_source_display, max_units=120)
 
     lines = [
         f"{emoji} <b>{title}</b>",
@@ -148,9 +171,9 @@ def format_job_message(job: Job) -> str:
     ]
 
     if job.salary:
-        lines.append(f"💰 {_escape_html(job.salary)}")
+        lines.append(f"💰 {_escape_html(job.salary, max_units=200)}")
     if job.job_type:
-        lines.append(f"📋 {_escape_html(job.job_type)}")
+        lines.append(f"📋 {_escape_html(job.job_type, max_units=200)}")
     if job.is_remote:
         lines.append("🌍 Remote")
 
@@ -182,13 +205,38 @@ def format_job_message(job: Job) -> str:
     return "\n".join(lines)
 
 
-def _plain_text_fallback(message: str, limit: int = 4000) -> str:
-    """Convert our small HTML subset to safe plain text and keep under limit."""
-    text = re.sub(r"<a\s+href=\"([^\"]*)\">([^<]*)</a>", r"\2: \1", message)
+def _plain_text_fallback(message: str, limit: int = 4000) -> str | None:
+    """Fit plain text around complete links, or decline if URLs alone cannot fit."""
+    links: list[tuple[str, str]] = []
+
+    def expand_link(match):
+        expanded = f"{match[2]}: {match[1]}"
+        links.append((html.unescape(expanded), html.unescape(match[1])))
+        return expanded
+
+    text = re.sub(r"<a\s+href=\"([^\"]*)\">([^<]*)</a>", expand_link, message)
     text = re.sub(r"</?b>", "", text)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
-    return text[:limit]
+    if _utf16_units(text) <= limit:
+        return text
+    if not links:
+        return _truncate_utf16(text, limit)
+
+    # Move complete links after the clipped metadata. Do not cut an application
+    # URL: that could send users to a different or unusable destination.
+    link_text = "\n".join(dict.fromkeys(link for link, _ in links))
+    if _utf16_units(link_text) > limit:
+        link_text = "\n".join(dict.fromkeys(url for _, url in links))
+    if _utf16_units(link_text) > limit:
+        return None
+    for link, _ in links:
+        text = text.replace("🔗 " + link, "").replace(link, "")
+    text = text.strip()
+    remaining = limit - _utf16_units(link_text)
+    if not text or remaining <= 1:
+        return link_text
+    return _truncate_utf16(text, remaining - 1) + "\n" + link_text
 
 
 # ─── Sending ─────────────────────────────────────────────────
@@ -327,6 +375,8 @@ class TelegramClient:
                     description = result.error.lower()
                     if "parse entities" in description or "message is too long" in description:
                         fallback = _plain_text_fallback(message)
+                        if fallback is None:
+                            return result
                         fallback_result = self.send_message(
                             fallback,
                             thread_id,
@@ -432,9 +482,12 @@ def send_jobs(jobs: list[Job]) -> int:
     return total_sent
 
 
-def _escape_html(text, *, quote: bool = False) -> str:
+def _escape_html(text, *, quote: bool = False, max_units: int | None = None) -> str:
     if text is None:
         return ""
     if isinstance(text, list):
         text = ", ".join(str(t) for t in text)
-    return html.escape(str(text), quote=quote)
+    text = str(text)
+    if max_units is not None:
+        text = _truncate_utf16(text, max_units)
+    return html.escape(text, quote=quote)
